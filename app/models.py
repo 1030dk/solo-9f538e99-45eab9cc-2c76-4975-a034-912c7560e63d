@@ -30,6 +30,11 @@ class ReconfigureRequest(BaseModel):
     reject_at: Optional[Literal["A", "B"]] = Field(
         default=None, description="故障注入：指定哪一端拒绝改配"
     )
+    delay_stage: Optional[Literal["before_commit", "after_commit"]] = Field(
+        default=None, description="演练延时：对端提交前/回包前暂停"
+    )
+    delay_seconds: float = Field(default=0.0, ge=0.0, le=15.0,
+                                 description="演练延时时长（秒）")
 
 
 class HoldRequest(BaseModel):
@@ -79,7 +84,12 @@ class SwitchConfig(BaseModel):
     hold_untagged: bool
     hold_all: bool
     prepared_pvid: Optional[int] = None
-    config_generation: int = 0
+    active_txid: Optional[int] = Field(
+        default=None, description="当前活动改配事务 ID；None 表示无在途事务（已恢复/已提交）"
+    )
+    config_epoch: int = Field(
+        default=0, description="配置纪元：每次 commit/restore/reset 递增，用于检测迟到操作"
+    )
     held_count: int
     tx_count: int
     rx_count: int
@@ -88,7 +98,10 @@ class SwitchConfig(BaseModel):
 
 class ReconfigureResult(BaseModel):
     success: bool
-    phase: str
+    phase: str = Field(
+        description="committed / prepare / commit / aborted_by_restore"
+    )
+    txid: Optional[int] = Field(default=None, description="本次改配事务 ID（fencing 令牌）")
     prepared: dict[str, int]
     final_default_vlans: dict[str, int]
     detail: str

@@ -40,6 +40,13 @@ class ReconfigureRejected(Exception):
     """故障注入：该端拒绝改配。"""
 
 
+class TransactionStale(Exception):
+    """迟到的改配事务操作：该事务已被 /restore 或更新的事务取代。
+
+    触发后调用方必须把旧请求按"已被恢复中止"处理，且不得再改动配置。
+    """
+
+
 class _UdpProtocol(asyncio.DatagramProtocol):
     def __init__(self, engine: "SwitchEngine"):
         self.engine = engine
@@ -78,8 +85,15 @@ class SwitchEngine:
         self._seq = itertools.count(1)
         self._tx_count = 0
         self._rx_count = 0
+        # 两阶段改配事务：_active_txid 为 None 表示没有活动事务。
+        # 每个 prepare 分配全局单调递增的 txid，commit/abort/rollback 都必须
+        # 携带 txid 并与活动事务匹配——这是防止"迟到的旧提交/旧回滚"在
+        # /restore 或新改配之后改动配置的 fencing 令牌。
+        self._active_txid: Optional[int] = None
         self._prepared_pvid: Optional[int] = None
-        self._config_generation = 0
+        # 配置纪元：commit/restore/reset 每次真实改动配置都递增，
+        # 供协调器在对端回包后确认两端仍处于同一纪元。
+        self._config_epoch = 0
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._transport: Optional[asyncio.DatagramTransport] = None
@@ -96,7 +110,8 @@ class SwitchEngine:
         # 发送用独立阻塞 socket（本地回环/容器网桥 sendto 实际不阻塞），
         # 与接收 endpoint 的 socket 分离，避免收发互相干扰
         self._tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        _, self._transport = await self._loop.create_datagram_endpoint(
+        # create_datagram_endpoint 返回 (transport, protocol)，顺序不能反
+        self._transport, _protocol = await self._loop.create_datagram_endpoint(
             lambda: _UdpProtocol(self), sock=sock
         )
 
@@ -154,7 +169,8 @@ class SwitchEngine:
                 "hold_untagged": self._hold_untagged,
                 "hold_all": self._hold_all,
                 "prepared_pvid": self._prepared_pvid,
-                "config_generation": self._config_generation,
+                "active_txid": self._active_txid,
+                "config_epoch": self._config_epoch,
                 "held_count": len(self._held),
                 "tx_count": self._tx_count,
                 "rx_count": self._rx_count,
@@ -308,7 +324,14 @@ class SwitchEngine:
             self._hold_all = False
             return self.snapshot()
 
-    # ---------- 两阶段改配 ----------
+    # ---------- 两阶段改配（txid fencing） ----------
+    #
+    # 不变式：
+    # 1. 每次 prepare 分配一个新的单调 txid 并成为唯一活动事务；旧 txid 立即失效。
+    # 2. commit/abort/rollback 只接受当前活动 txid；不匹配一律抛 TransactionStale，
+    #    且绝不触碰 PVID——迟到的旧提交/旧回滚因此无法覆盖恢复后的配置。
+    # 3. restore（人工 /restore 或内部恢复入口）无条件把 PVID 置回 10 并清退
+    #    活动事务，使一切在途旧操作随后都落入第 2 条的失效分支。
 
     def prepare(self, new_pvid: int, reject: bool = False) -> dict:
         with self._lock:
@@ -319,43 +342,99 @@ class SwitchEngine:
             if new_pvid == self._default_pvid:
                 # 允许幂等：准备一个无变化的事务
                 pass
+            self._active_txid = self._config_epoch + 1
+            self._config_epoch = self._active_txid
             self._prepared_pvid = int(new_pvid)
             return {
                 "name": self.name,
+                "txid": self._active_txid,
                 "prepared_pvid": self._prepared_pvid,
                 "current_pvid": self._default_pvid,
+                "config_epoch": self._config_epoch,
             }
 
-    def commit(self) -> dict:
-        with self._lock:
-            if self._prepared_pvid is None:
-                raise RuntimeError(f"交换机 {self.name} 没有待提交的改配事务")
-            old = self._default_pvid
-            self._default_pvid = self._prepared_pvid
-            self._prepared_pvid = None
-            self._config_generation += 1
-            self._log("rx", f"cfg-{uuid.uuid4().hex[:8]}", False, None, None,
-                      "", note=f"PVID 提交: {old} -> {self._default_pvid}")
-            return {"name": self.name, "default_vlan": self._default_pvid,
-                    "generation": self._config_generation}
+    def _require_active(self, txid: int) -> None:
+        if txid is None or self._active_txid != txid:
+            raise TransactionStale(
+                f"交换机 {self.name} 收到迟到的事务操作 txid={txid}，"
+                f"当前活动事务 txid={self._active_txid}（已被 /restore 或更新的改配取代），"
+                "拒绝执行且不改动配置"
+            )
 
-    def abort(self) -> dict:
+    def commit(self, txid: int) -> dict:
         with self._lock:
+            self._require_active(txid)
+            old = self._default_pvid
+            target = self._prepared_pvid
+            self._default_pvid = target
+            self._prepared_pvid = None
+            self._active_txid = None
+            self._config_epoch += 1
+            self._log("rx", f"cfg-{uuid.uuid4().hex[:8]}", False, None, None,
+                      "", note=f"PVID 提交(txid={txid}): {old} -> {target}")
+            return {"name": self.name, "txid": txid,
+                    "default_vlan": self._default_pvid,
+                    "config_epoch": self._config_epoch}
+
+    def abort(self, txid: Optional[int] = None) -> dict:
+        with self._lock:
+            if txid is not None and self._active_txid != txid:
+                # 迟到的 abort：事务已不存在（被恢复清退或已提交），空操作即可
+                return {"name": self.name, "txid": txid, "aborted": False,
+                        "default_vlan": self._default_pvid,
+                        "note": "事务已失效，abort 空操作"}
             prepared = self._prepared_pvid
             self._prepared_pvid = None
-            return {"name": self.name, "aborted_prepared": prepared,
+            self._active_txid = None
+            return {"name": self.name, "txid": txid, "aborted": True,
+                    "aborted_prepared": prepared,
                     "default_vlan": self._default_pvid}
 
-    def restore_pvid_10(self) -> dict:
-        """失败恢复：显式恢复默认 VLAN 10 并清掉悬挂事务。"""
+    def rollback(self, txid: int) -> dict:
+        """带 fencing 的回滚：仅当 txid 仍是活动事务时才恢复 PVID=10。
+
+        迟到的旧回滚（/restore 之后或新改配之后）命中失效分支并空操作，
+        保证不会把恢复后的新配置改回 10。
+        """
         with self._lock:
+            if self._active_txid != txid:
+                self._log("rx", f"cfg-{uuid.uuid4().hex[:8]}", False, None, None,
+                          "", note=(f"忽略迟到的旧回滚(txid={txid})："
+                                    f"当前活动事务 txid={self._active_txid}，"
+                                    f"保持 PVID={self._default_pvid} 不变"))
+                return {"name": self.name, "txid": txid, "applied": False,
+                        "default_vlan": self._default_pvid,
+                        "note": "stale rollback ignored"}
             old = self._default_pvid
             self._prepared_pvid = None
+            self._active_txid = None
             self._default_pvid = DEFAULT_PVID
-            self._config_generation += 1
+            self._config_epoch += 1
             self._log("rx", f"cfg-{uuid.uuid4().hex[:8]}", False, None, None,
-                      "", note=f"改配失败恢复: PVID {old} -> {DEFAULT_PVID}")
-            return {"name": self.name, "default_vlan": self._default_pvid}
+                      "", note=f"改配回滚(txid={txid}): PVID {old} -> {DEFAULT_PVID}")
+            return {"name": self.name, "txid": txid, "applied": True,
+                    "default_vlan": self._default_pvid,
+                    "config_epoch": self._config_epoch}
+
+    def restore_pvid_10(self) -> dict:
+        """人工恢复：无条件把 PVID 置回 10 并清退一切在途改配事务。
+
+        清退后，该事务在两端的迟到 commit 会被 fencing 拒绝（409），
+        迟到 rollback 会被忽略（空操作）。
+        """
+        with self._lock:
+            old = self._default_pvid
+            stale_txid = self._active_txid
+            self._prepared_pvid = None
+            self._active_txid = None
+            self._default_pvid = DEFAULT_PVID
+            self._config_epoch += 1
+            note = f"人工/恢复入口清退事务 txid={stale_txid}，" if stale_txid else ""
+            self._log("rx", f"cfg-{uuid.uuid4().hex[:8]}", False, None, None,
+                      "", note=f"{note}PVID 恢复: {old} -> {DEFAULT_PVID}")
+            return {"name": self.name, "default_vlan": self._default_pvid,
+                    "config_epoch": self._config_epoch,
+                    "aborted_txid": stale_txid}
 
     def reset(self, clear_logs: bool = True, release_held: bool = True) -> dict:
         """演练重置：恢复初始配置，可选清空日志与暂扣队列。"""
@@ -364,9 +443,10 @@ class SwitchEngine:
                 self.release_held(discard=True)
             self._default_pvid = DEFAULT_PVID
             self._prepared_pvid = None
+            self._active_txid = None
             self._hold_untagged = False
             self._hold_all = False
-            self._config_generation = 0
+            self._config_epoch = 0
             if clear_logs:
                 self._logs.clear()
             self._tx_count = 0
